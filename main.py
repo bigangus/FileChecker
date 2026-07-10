@@ -358,6 +358,16 @@ class FileCheckerApp:
         )
         self.open_folder_btn.pack(side=tk.RIGHT)
 
+        self.delete_btn = tk.Button(
+            result_header, text="🗑️ 彻底删除", command=self._delete_selected_file,
+            font=('Microsoft YaHei UI', 9),
+            bg='#fee2e2', fg=COLORS['danger'],
+            bd=1, padx=12, pady=3, cursor='hand2',
+            state=tk.DISABLED,
+            activebackground='#fecaca',
+        )
+        self.delete_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
         # Treeview
         tree_frame = tk.Frame(parent, bg=COLORS['card'],
                               highlightbackground=COLORS['border'],
@@ -397,6 +407,7 @@ class FileCheckerApp:
 
         self.tree.bind('<Double-1>', self._on_tree_double_click)
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
+        self.tree.bind('<Delete>', lambda e: self._delete_selected_file())
 
         # 右键菜单
         self.tree_menu = tk.Menu(self.root, tearoff=0)
@@ -404,6 +415,8 @@ class FileCheckerApp:
         self.tree_menu.add_command(label="📂 打开文件夹", command=self._open_selected_folder)
         self.tree_menu.add_separator()
         self.tree_menu.add_command(label="📋 复制路径", command=self._copy_selected_path)
+        self.tree_menu.add_separator()
+        self.tree_menu.add_command(label="🗑️ 彻底删除", command=self._delete_selected_file)
         self.tree.bind('<Button-3>', self._show_tree_menu)
 
         # 详情文本框
@@ -693,9 +706,11 @@ class FileCheckerApp:
         selection = self.tree.selection()
         if selection:
             self.open_folder_btn.config(state=tk.NORMAL)
+            self.delete_btn.config(state=tk.NORMAL)
             self._show_match_details(selection[0])
         else:
             self.open_folder_btn.config(state=tk.DISABLED)
+            self.delete_btn.config(state=tk.DISABLED)
 
     def _on_tree_double_click(self, event):
         self._open_selected_file()
@@ -783,6 +798,64 @@ class FileCheckerApp:
                 subprocess.run(['open', folder])
         except Exception as e:
             messagebox.showerror("错误", f"无法打开文件夹:\n{e}")
+
+    def _delete_selected_file(self):
+        """彻底删除选中的文件"""
+        path = self._get_selected_file_path()
+        if not path:
+            return
+
+        # 确认对话框
+        file_name = os.path.basename(path)
+        confirmed = messagebox.askyesno(
+            "确认删除",
+            f"确定要彻底删除以下文件吗？\n\n"
+            f"📄 {file_name}\n"
+            f"📂 {path}\n\n"
+            f"⚠️ 此操作不可恢复！文件将被永久删除，不会进入回收站。",
+            icon='warning',
+        )
+        if not confirmed:
+            return
+
+        # 执行删除
+        try:
+            os.remove(path)
+            # 从结果列表中移除
+            self._remove_result_by_path(path)
+            self.status_label.config(text=f"已彻底删除: {path}")
+        except PermissionError:
+            messagebox.showerror("删除失败",
+                f"没有权限删除该文件，可能正在被其他程序占用。\n\n{path}")
+        except FileNotFoundError:
+            messagebox.showwarning("文件不存在",
+                f"文件可能已被移动或删除。\n\n{path}")
+            self._remove_result_by_path(path)
+        except Exception as e:
+            messagebox.showerror("删除失败", f"删除文件时发生错误:\n{e}")
+
+    def _remove_result_by_path(self, file_path: str):
+        """从 Treeview 和 all_results 中移除指定路径的结果"""
+        # 找到并删除 Treeview 中的项
+        for item_id, result in self.all_results:
+            if result.file_path == file_path:
+                self.tree.delete(item_id)
+                break
+
+        # 从 all_results 中移除
+        self.all_results = [(iid, r) for iid, r in self.all_results if r.file_path != file_path]
+
+        # 更新计数
+        count = len(self.all_results)
+        self.result_count_label.config(
+            text=f"找到 {count} 个匹配文件" if count > 0 else "未找到匹配文件"
+        )
+
+        # 如果没有结果了，禁用导出和删除按钮
+        if count == 0:
+            self.export_btn.config(state=tk.DISABLED)
+            self.delete_btn.config(state=tk.DISABLED)
+            self.detail_text.delete('1.0', tk.END)
 
     def _copy_selected_path(self):
         path = self._get_selected_file_path()
