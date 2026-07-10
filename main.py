@@ -1,6 +1,7 @@
 """
 文件关键字检索工具 - Windows GUI 应用
 支持搜索所有磁盘中的 Word (.docx/.doc)、PDF、Excel (.xlsx/.xls) 文件
+支持多关键字搜索（空格分隔）和 AND/OR 匹配模式
 """
 
 import os
@@ -13,14 +14,14 @@ from pathlib import Path
 from datetime import datetime
 
 # ---------------------------------------------------------------------------
-# 平台检测 - 仅在 Windows 上导入 win32 相关模块
+# 平台检测
 # ---------------------------------------------------------------------------
 IS_WINDOWS = sys.platform == 'win32'
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
 
-from search_engine import SearchEngine, FileResult, SearchMatch, SearchStats
+from search_engine import SearchEngine, FileResult, SearchMatch, SearchStats, parse_keywords
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +61,8 @@ class FileCheckerApp:
         self.search_thread: threading.Thread = None
         self.cancel_event = threading.Event()
         self.all_results: list = []
+        self._result_buffer: list = []       # 批量更新缓冲区
+        self._flush_timer_id: str = None     # 批量刷新定时器
 
         # 设置图标
         self._set_icon()
@@ -75,9 +78,8 @@ class FileCheckerApp:
     # ------------------------------------------------------------------
 
     def _set_icon(self):
-        """设置窗口图标 (Windows 上可用 .ico)"""
+        """设置窗口图标"""
         try:
-            # 运行时从资源路径加载
             if getattr(sys, 'frozen', False):
                 base = sys._MEIPASS
             else:
@@ -100,23 +102,13 @@ class FileCheckerApp:
 
     def _build_ui(self):
         """构建完整界面"""
-        # 主容器
         main_frame = tk.Frame(self.root, bg=COLORS['bg'])
         main_frame.pack(fill=tk.BOTH, expand=True, padx=16, pady=12)
 
-        # 顶部标题
         self._build_header(main_frame)
-
-        # 搜索配置区
         self._build_search_panel(main_frame)
-
-        # 进度条
         self._build_progress_bar(main_frame)
-
-        # 结果区
         self._build_result_panel(main_frame)
-
-        # 状态栏
         self._build_statusbar(main_frame)
 
     def _build_header(self, parent):
@@ -149,7 +141,7 @@ class FileCheckerApp:
 
         # ---- 第一行: 磁盘选择 + 关键字 ----
         row1 = tk.Frame(inner, bg=COLORS['card'])
-        row1.pack(fill=tk.X, pady=(0, 10))
+        row1.pack(fill=tk.X, pady=(0, 8))
 
         # 磁盘选择
         tk.Label(row1, text="搜索磁盘:", font=('Microsoft YaHei UI', 10),
@@ -169,13 +161,22 @@ class FileCheckerApp:
         keyword_entry = tk.Entry(
             row1, textvariable=self.keyword_var,
             font=('Microsoft YaHei UI', 12),
-            width=30, bd=1, relief=tk.SOLID,
+            width=35, bd=1, relief=tk.SOLID,
         )
         keyword_entry.pack(side=tk.LEFT, ipady=3)
         keyword_entry.bind('<Return>', lambda e: self._start_search())
         keyword_entry.focus_set()
 
-        # ---- 第二行: 文件类型 + 选项 + 按钮 ----
+        # 输入提示
+        hint_label = tk.Label(
+            row1,
+            text="  多个关键字用空格分隔，如: 合同 发票  短语用\"引号\"",
+            font=('Microsoft YaHei UI', 8),
+            fg=COLORS['text_secondary'], bg=COLORS['card'],
+        )
+        hint_label.pack(side=tk.LEFT)
+
+        # ---- 第二行: 文件类型 + 匹配模式 + 按钮 ----
         row2 = tk.Frame(inner, bg=COLORS['card'])
         row2.pack(fill=tk.X)
 
@@ -200,6 +201,32 @@ class FileCheckerApp:
                 activebackground=COLORS['card'],
             )
             cb.pack(side=tk.LEFT, padx=(4, 0))
+
+        # 分隔
+        ttk.Separator(row2, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=16, fill=tk.Y)
+
+        # 匹配模式：OR / AND
+        tk.Label(row2, text="匹配:", font=('Microsoft YaHei UI', 10),
+                 fg=COLORS['text'], bg=COLORS['card']).pack(side=tk.LEFT)
+
+        self.match_mode_var = tk.StringVar(value='or')
+        or_radio = tk.Radiobutton(
+            row2, text="任一（或）", variable=self.match_mode_var, value='or',
+            font=('Microsoft YaHei UI', 9),
+            fg=COLORS['text'], bg=COLORS['card'],
+            selectcolor=COLORS['card'],
+            activebackground=COLORS['card'],
+        )
+        or_radio.pack(side=tk.LEFT, padx=(4, 0))
+
+        and_radio = tk.Radiobutton(
+            row2, text="全部（且）", variable=self.match_mode_var, value='and',
+            font=('Microsoft YaHei UI', 9),
+            fg=COLORS['text'], bg=COLORS['card'],
+            selectcolor=COLORS['card'],
+            activebackground=COLORS['card'],
+        )
+        and_radio.pack(side=tk.LEFT, padx=(4, 0))
 
         # 分隔
         ttk.Separator(row2, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=16, fill=tk.Y)
@@ -257,7 +284,6 @@ class FileCheckerApp:
             )
             cb.pack(side=tk.LEFT, padx=2)
 
-        # 全选/取消全选
         sep = tk.Frame(self.drive_frame, bg=COLORS['card'], width=1)
         sep.pack(side=tk.LEFT, padx=6)
 
@@ -292,11 +318,9 @@ class FileCheckerApp:
         self.progress_bar = ttk.Progressbar(
             self.progress_frame, mode='indeterminate',
         )
-        # 默认隐藏进度条
 
     def _build_result_panel(self, parent):
         """结果展示面板"""
-        # 结果标题栏
         result_header = tk.Frame(parent, bg=COLORS['bg'])
         result_header.pack(fill=tk.X, pady=(8, 4))
 
@@ -314,7 +338,6 @@ class FileCheckerApp:
         )
         self.result_count_label.pack(side=tk.LEFT, padx=(12, 0))
 
-        # 操作按钮
         self.export_btn = tk.Button(
             result_header, text="📄 导出结果", command=self._export_results,
             font=('Microsoft YaHei UI', 9),
@@ -326,7 +349,7 @@ class FileCheckerApp:
         self.export_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
         self.open_folder_btn = tk.Button(
-            result_header, text="📂 打开所在文件夹", command=self._open_selected_folder,
+            result_header, text="📂 打开文件夹", command=self._open_selected_folder,
             font=('Microsoft YaHei UI', 9),
             bg=COLORS['card'], fg=COLORS['text'],
             bd=1, padx=12, pady=3, cursor='hand2',
@@ -335,13 +358,12 @@ class FileCheckerApp:
         )
         self.open_folder_btn.pack(side=tk.RIGHT)
 
-        # 结果树形视图 (使用 Treeview 实现)
+        # Treeview
         tree_frame = tk.Frame(parent, bg=COLORS['card'],
                               highlightbackground=COLORS['border'],
                               highlightthickness=1, bd=0)
         tree_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Treeview
         columns = ('file_name', 'file_path', 'matches', 'type')
         self.tree = ttk.Treeview(
             tree_frame, columns=columns, show='tree headings',
@@ -359,7 +381,6 @@ class FileCheckerApp:
         self.tree.column('matches', width=70, anchor=tk.CENTER)
         self.tree.column('type', width=70, anchor=tk.CENTER)
 
-        # 滚动条
         y_scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         x_scroll = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
         self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
@@ -371,23 +392,21 @@ class FileCheckerApp:
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
 
-        # 样式 - 设置行高
         style = ttk.Style()
         style.configure('Treeview', rowheight=26, font=('Microsoft YaHei UI', 9))
 
-        # 双击打开文件
         self.tree.bind('<Double-1>', self._on_tree_double_click)
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
 
         # 右键菜单
         self.tree_menu = tk.Menu(self.root, tearoff=0)
         self.tree_menu.add_command(label="📄 打开文件", command=self._open_selected_file)
-        self.tree_menu.add_command(label="📂 打开所在文件夹", command=self._open_selected_folder)
+        self.tree_menu.add_command(label="📂 打开文件夹", command=self._open_selected_folder)
         self.tree_menu.add_separator()
         self.tree_menu.add_command(label="📋 复制路径", command=self._copy_selected_path)
         self.tree.bind('<Button-3>', self._show_tree_menu)
 
-        # 详情文本框 (底部)
+        # 详情文本框
         self.detail_frame = tk.Frame(parent, bg=COLORS['card'],
                                      highlightbackground=COLORS['border'],
                                      highlightthickness=1, bd=0)
@@ -411,7 +430,6 @@ class FileCheckerApp:
         )
         self.detail_text.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
 
-        # 配置文本标签
         self.detail_text.tag_configure('highlight', background='#fde68a', foreground='#92400e')
         self.detail_text.tag_configure('header', font=('Consolas', 10, 'bold'), foreground=COLORS['primary'])
         self.detail_text.tag_configure('info', foreground=COLORS['text_secondary'])
@@ -422,7 +440,7 @@ class FileCheckerApp:
         status.pack(fill=tk.X, pady=(6, 0))
 
         self.status_label = tk.Label(
-            parent, text="就绪 | 请在关键字输入框中输入要搜索的内容",
+            parent, text="就绪 | 输入关键字搜索，多个关键字用空格分隔",
             font=('Microsoft YaHei UI', 8),
             fg=COLORS['text_secondary'], bg=COLORS['bg'], anchor=tk.W,
         )
@@ -441,7 +459,6 @@ class FileCheckerApp:
             for letter in string.ascii_uppercase:
                 path = f"{letter}:\\"
                 if os.path.exists(path):
-                    # 获取磁盘类型
                     drive_type = windll.kernel32.GetDriveTypeW(path)
                     type_names = {
                         2: '可移动磁盘', 3: '本地磁盘', 4: '网络驱动器',
@@ -451,12 +468,10 @@ class FileCheckerApp:
                     label = f"{letter}: ({type_name})" if type_name else f"{letter}:"
                     drives.append((path, label))
         else:
-            # macOS / Linux - 仅搜索用户目录及挂载点
             drives.append(('/', '根目录 /'))
             home = os.path.expanduser('~')
             if home != '/':
                 drives.append((home, f'用户目录 ({home})'))
-            # 检查 /Volumes (macOS)
             if os.path.exists('/Volumes'):
                 for vol in os.listdir('/Volumes'):
                     vol_path = os.path.join('/Volumes', vol)
@@ -466,7 +481,6 @@ class FileCheckerApp:
         return drives
 
     def _get_selected_drives(self) -> list:
-        """获取用户选中的磁盘"""
         return [d for d, var in self.drive_vars.items() if var.get()]
 
     def _toggle_all_drives(self, state: bool):
@@ -482,9 +496,14 @@ class FileCheckerApp:
 
     def _start_search(self):
         """开始搜索"""
-        keyword = self.keyword_var.get().strip()
-        if not keyword:
+        keyword_str = self.keyword_var.get().strip()
+        if not keyword_str:
             messagebox.showwarning("提示", "请输入搜索关键字")
+            return
+
+        keywords = parse_keywords(keyword_str)
+        if not keywords:
+            messagebox.showwarning("提示", "请输入有效的搜索关键字")
             return
 
         drives = self._get_selected_drives()
@@ -509,22 +528,30 @@ class FileCheckerApp:
         # 显示进度条
         self.progress_bar.pack(fill=tk.X, pady=(2, 0))
         self.progress_bar.start()
-        self.progress_label.config(text="正在扫描磁盘，收集文件列表...")
+        self.progress_label.config(text="正在启动搜索...")
         self.status_label.config(text="搜索中...")
+
+        # 多关键字提示
+        if len(keywords) > 1:
+            mode_text = "任一匹配" if self.match_mode_var.get() == 'or' else "全部匹配"
+            self.progress_label.config(
+                text=f"正在启动搜索... | {len(keywords)} 个关键字 | {mode_text}"
+            )
 
         # 创建搜索引擎
         self.search_engine = SearchEngine(
-            keyword=keyword,
+            keywords=keywords,
             drives=drives,
             file_types=file_types,
             case_sensitive=self.case_var.get(),
+            match_mode=self.match_mode_var.get(),
             max_workers=8,
             progress_callback=self._on_progress,
             result_callback=self._on_result,
             cancel_event=self.cancel_event,
         )
 
-        # 在新线程中执行搜索
+        # 启动搜索线程
         self.search_thread = threading.Thread(
             target=self._run_search, daemon=True
         )
@@ -534,41 +561,59 @@ class FileCheckerApp:
         """在后台线程中跑搜索"""
         try:
             results = self.search_engine.search()
+            # 清空缓冲区中剩余的结果
+            self.root.after(0, self._flush_result_buffer)
             self.root.after(0, lambda: self._on_search_complete(results))
         except Exception as e:
             self.root.after(0, lambda: self._on_search_error(str(e)))
 
     def _on_progress(self, message: str):
-        """进度回调（主线程）"""
-        self.root.after(0, lambda: self._update_progress(message))
+        """进度回调（后台线程 -> 主线程）"""
+        self.root.after(0, lambda m=message: self._update_progress(m))
 
     def _update_progress(self, message: str):
         self.progress_label.config(text=message)
         self.status_label.config(text=message)
 
     def _on_result(self, result: FileResult):
-        """单个文件结果回调（主线程）"""
-        self.root.after(0, lambda: self._add_result_to_tree(result))
+        """
+        单个文件结果回调（后台线程 -> 主线程）。
+        使用缓冲批量更新 Treeview，避免 UI 卡顿。
+        """
+        self._result_buffer.append(result)
+        # 每攒够 15 个或首次结果时刷新
+        if len(self._result_buffer) >= 15:
+            self.root.after(0, self._flush_result_buffer)
+        else:
+            # 启动/重置定时器，200ms 后强制刷新
+            if self._flush_timer_id is not None:
+                self.root.after_cancel(self._flush_timer_id)
+            self._flush_timer_id = self.root.after(200, self._flush_result_buffer)
 
-    def _add_result_to_tree(self, result: FileResult):
-        """将单个结果添加到树形视图"""
+    def _flush_result_buffer(self):
+        """将缓冲区中的结果批量插入 Treeview"""
+        self._flush_timer_id = None
+        if not self._result_buffer:
+            return
+
+        batch = self._result_buffer[:]
+        self._result_buffer.clear()
+
         type_labels = {'word': '📝 Word', 'pdf': '📕 PDF', 'excel': '📊 Excel'}
-        type_label = type_labels.get(result.file_type, result.file_type)
 
-        # 插入主行
-        item_id = self.tree.insert(
-            '', tk.END,
-            values=(
-                result.file_name,
-                result.file_path,
-                str(result.match_count),
-                type_label,
-            ),
-            tags=(result.file_path,),  # 用 tags 存储路径以便检索
-        )
-
-        # 存储完整结果
-        self.all_results.append((item_id, result))
+        # 批量插入（先构建所有数据再一次性操作）
+        for result in batch:
+            type_label = type_labels.get(result.file_type, result.file_type)
+            item_id = self.tree.insert(
+                '', tk.END,
+                values=(
+                    result.file_name,
+                    result.file_path,
+                    str(result.match_count),
+                    type_label,
+                ),
+            )
+            self.all_results.append((item_id, result))
 
         self.result_count_label.config(
             text=f"找到 {len(self.all_results)} 个匹配文件"
@@ -584,21 +629,32 @@ class FileCheckerApp:
 
         stats = self.search_engine.stats
         elapsed = stats.elapsed_seconds
+        keywords = self.search_engine.keywords
+        kw_text = ' + '.join(keywords) if len(keywords) > 1 else keywords[0]
+
         summary = (
-            f"搜索完成 | 扫描了 {stats.files_scanned} 个文件，"
-            f"找到 {stats.files_matched} 个匹配文件，"
-            f"共 {stats.total_matches} 处匹配 | 耗时 {elapsed:.1f} 秒"
+            f"搜索完成 | 关键字: \"{kw_text}\" | "
+            f"扫描 {stats.files_scanned} 个文件，"
+            f"匹配 {stats.files_matched} 个，"
+            f"共 {stats.total_matches} 处 | 耗时 {elapsed:.1f} 秒"
         )
         self.progress_label.config(text=summary)
         self.status_label.config(text=summary)
         self.result_title.config(
-            text=f"搜索结果（关键字: \"{self.search_engine.keyword}\"）"
+            text=f"搜索结果（关键字: \"{kw_text}\"）"
         )
 
         if not results:
             self.result_count_label.config(text="未找到匹配文件")
             self.detail_text.delete('1.0', tk.END)
-            self.detail_text.insert('1.0', "未找到任何匹配的文件。\n\n建议：\n  · 检查关键字拼写是否正确\n  · 尝试更简短的关键字\n  · 确认已选择正确的文件类型和磁盘")
+            self.detail_text.insert('1.0',
+                "未找到任何匹配的文件。\n\n"
+                "建议：\n"
+                "  · 检查关键字拼写是否正确\n"
+                "  · 尝试更简短的关键字\n"
+                "  · 尝试将匹配模式切换为\"任一（或）\"\n"
+                "  · 确认已选择正确的文件类型和磁盘"
+            )
 
     def _on_search_error(self, error_msg: str):
         """搜索出错"""
@@ -616,13 +672,14 @@ class FileCheckerApp:
         if self.search_engine:
             self.search_engine.cancel()
         self.progress_label.config(text="正在取消...")
-        self.status_label.config(text="正在取消搜索...")
+        self.status_label.config(text="正在取消...")
         self.cancel_btn.config(state=tk.DISABLED)
 
     def _clear_results(self):
         """清空结果"""
         self.tree.delete(*self.tree.get_children())
         self.all_results.clear()
+        self._result_buffer.clear()
         self.detail_text.delete('1.0', tk.END)
         self.result_count_label.config(text="")
         self.result_title.config(text="搜索结果")
@@ -641,11 +698,9 @@ class FileCheckerApp:
             self.open_folder_btn.config(state=tk.DISABLED)
 
     def _on_tree_double_click(self, event):
-        """双击打开文件"""
         self._open_selected_file()
 
     def _get_selected_file_path(self) -> str:
-        """获取当前选中文件的路径"""
         selection = self.tree.selection()
         if not selection:
             return None
@@ -653,7 +708,6 @@ class FileCheckerApp:
         return values[1] if values and len(values) >= 2 else None
 
     def _get_selected_result(self):
-        """获取当前选中的 FileResult"""
         selection = self.tree.selection()
         if not selection:
             return None
@@ -663,41 +717,49 @@ class FileCheckerApp:
         return None
 
     def _show_match_details(self, item_id: str):
-        """在详情区域显示匹配详情"""
+        """在详情区域显示匹配详情，支持多关键字高亮"""
         for iid, result in self.all_results:
             if iid == item_id:
                 self.detail_text.delete('1.0', tk.END)
                 self.detail_text.insert(tk.END, f"文件: {result.file_name}\n", 'header')
                 self.detail_text.insert(tk.END, f"路径: {result.file_path}\n", 'info')
-                self.detail_text.insert(tk.END, f"类型: {result.file_type} | 匹配数: {result.match_count}\n", 'info')
+                self.detail_text.insert(tk.END,
+                    f"类型: {result.file_type} | 匹配数: {result.match_count}\n", 'info')
                 self.detail_text.insert(tk.END, '─' * 80 + '\n\n', 'info')
+
+                # 获取所有关键字用于高亮
+                keywords = self.search_engine.keywords if self.search_engine else []
+                case_sensitive = self.search_engine.case_sensitive if self.search_engine else False
 
                 for i, match in enumerate(result.matches, start=1):
                     loc = match.page_or_sheet if match.page_or_sheet else f"行{match.line_or_row}"
-                    self.detail_text.insert(tk.END, f"[{i}] 📍 {loc}\n", 'header')
-                    # 高亮关键字
-                    keyword = self.search_engine.keyword if self.search_engine else ""
+                    kw_tag = f" [匹配: {match.matched_keyword}]" if match.matched_keyword else ""
+                    self.detail_text.insert(tk.END, f"[{i}] 📍 {loc}{kw_tag}\n", 'header')
+
+                    # 高亮所有匹配的关键字
                     ctx = match.context
-                    # 插入带高亮的上下文
-                    parts = ctx.split(keyword) if keyword and self.case_var.get() else \
-                           self._split_highlight(ctx, keyword)
-                    for j, part in enumerate(parts):
-                        self.detail_text.insert(tk.END, part)
-                        if j < len(parts) - 1:
-                            self.detail_text.insert(tk.END, keyword, 'highlight')
+                    if not keywords:
+                        self.detail_text.insert(tk.END, ctx + '\n\n')
+                        continue
+
+                    # 构建高亮正则（匹配所有关键字）
+                    flags = 0 if case_sensitive else re.IGNORECASE
+                    escaped_kws = [re.escape(kw) for kw in keywords]
+                    combined = '|'.join(escaped_kws)
+                    highlight_pattern = re.compile(f'({combined})', flags)
+
+                    parts = highlight_pattern.split(ctx)
+                    for part in parts:
+                        if highlight_pattern.match(part):
+                            self.detail_text.insert(tk.END, part, 'highlight')
+                        else:
+                            self.detail_text.insert(tk.END, part)
                     self.detail_text.insert(tk.END, '\n\n')
 
                 self.detail_text.see('1.0')
                 return
 
-    def _split_highlight(self, text: str, keyword: str) -> list:
-        """忽略大小写分割文本，返回不含关键字的片段列表"""
-        if not keyword:
-            return [text]
-        return re.split(re.escape(keyword), text, flags=re.IGNORECASE)
-
     def _open_selected_file(self):
-        """打开选中的文件"""
         path = self._get_selected_file_path()
         if not path:
             return
@@ -710,7 +772,6 @@ class FileCheckerApp:
             messagebox.showerror("错误", f"无法打开文件:\n{e}")
 
     def _open_selected_folder(self):
-        """打开选中文件所在的文件夹"""
         path = self._get_selected_file_path()
         if not path:
             return
@@ -724,7 +785,6 @@ class FileCheckerApp:
             messagebox.showerror("错误", f"无法打开文件夹:\n{e}")
 
     def _copy_selected_path(self):
-        """复制文件路径"""
         path = self._get_selected_file_path()
         if path:
             self.root.clipboard_clear()
@@ -732,7 +792,6 @@ class FileCheckerApp:
             self.status_label.config(text=f"已复制路径: {path}")
 
     def _show_tree_menu(self, event):
-        """右键菜单"""
         item = self.tree.identify_row(event.y)
         if item:
             self.tree.selection_set(item)
@@ -796,12 +855,12 @@ class FileCheckerApp:
         import csv
         with open(file_path, 'w', encoding='utf-8-sig', newline='') as f:
             writer = csv.writer(f)
-            writer.writerow(['文件名', '路径', '类型', '位置', '行号', '上下文'])
+            writer.writerow(['文件名', '路径', '类型', '位置', '行号', '匹配关键字', '上下文'])
             for _, result in self.all_results:
                 for m in result.matches:
                     writer.writerow([
                         result.file_name, result.file_path, result.file_type,
-                        m.page_or_sheet, m.line_or_row, m.context,
+                        m.page_or_sheet, m.line_or_row, m.matched_keyword, m.context,
                     ])
 
     def _export_html(self, file_path: str):
@@ -821,6 +880,7 @@ class FileCheckerApp:
   .match-loc {{ color: #ea580c; font-weight: bold; font-size: 12px; }}
   .match-ctx {{ font-family: Consolas, monospace; font-size: 13px; }}
   .highlight {{ background: #fde68a; color: #92400e; padding: 1px 3px; border-radius: 2px; }}
+  .kw-tag {{ color: #2563eb; font-size: 11px; }}
 </style>
 </head>
 <body>
@@ -838,11 +898,18 @@ class FileCheckerApp:
 """
             for m in result.matches:
                 loc = m.page_or_sheet if m.page_or_sheet else f"行{m.line_or_row}"
-                ctx = m.context.replace(
-                    self.search_engine.keyword,
-                    f'<span class="highlight">{self.search_engine.keyword}</span>'
-                )
-                html += f'  <div class="match"><span class="match-loc">📍 {loc}</span><br><span class="match-ctx">{ctx}</span></div>\n'
+                ctx = m.context
+                # 高亮所有关键字
+                if self.search_engine:
+                    for kw in self.search_engine.keywords:
+                        flags = 0 if self.search_engine.case_sensitive else re.IGNORECASE
+                        ctx = re.sub(
+                            re.escape(kw),
+                            f'<span class="highlight">{kw}</span>',
+                            ctx, flags=flags
+                        )
+                kw_tag = f' <span class="kw-tag">[{m.matched_keyword}]</span>' if m.matched_keyword else ''
+                html += f'  <div class="match"><span class="match-loc">📍 {loc}</span>{kw_tag}<br><span class="match-ctx">{ctx}</span></div>\n'
             html += '</div>\n'
 
         html += '</body></html>'
