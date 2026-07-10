@@ -338,6 +338,22 @@ class FileCheckerApp:
         )
         self.result_count_label.pack(side=tk.LEFT, padx=(12, 0))
 
+        # 选中计数
+        self.selected_count_label = tk.Label(
+            result_header, text="",
+            font=('Microsoft YaHei UI', 9),
+            fg=COLORS['primary'], bg=COLORS['bg'],
+        )
+        self.selected_count_label.pack(side=tk.LEFT, padx=(8, 0))
+
+        # 批量操作提示
+        tk.Label(result_header,
+            text="  (Ctrl+点击多选 · Shift+点击范围选择)",
+            font=('Microsoft YaHei UI', 8),
+            fg=COLORS['text_secondary'], bg=COLORS['bg'],
+        ).pack(side=tk.LEFT)
+
+        # 右侧按钮
         self.export_btn = tk.Button(
             result_header, text="📄 导出结果", command=self._export_results,
             font=('Microsoft YaHei UI', 9),
@@ -358,8 +374,18 @@ class FileCheckerApp:
         )
         self.open_folder_btn.pack(side=tk.RIGHT)
 
+        self.move_btn = tk.Button(
+            result_header, text="📁 移动到...", command=self._move_selected_files,
+            font=('Microsoft YaHei UI', 9),
+            bg=COLORS['card'], fg=COLORS['text'],
+            bd=1, padx=12, pady=3, cursor='hand2',
+            state=tk.DISABLED,
+            activebackground=COLORS['border'],
+        )
+        self.move_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
         self.delete_btn = tk.Button(
-            result_header, text="🗑️ 彻底删除", command=self._delete_selected_file,
+            result_header, text="🗑️ 彻底删除", command=self._delete_selected_files,
             font=('Microsoft YaHei UI', 9),
             bg='#fee2e2', fg=COLORS['danger'],
             bd=1, padx=12, pady=3, cursor='hand2',
@@ -377,7 +403,7 @@ class FileCheckerApp:
         columns = ('file_name', 'file_path', 'matches', 'type')
         self.tree = ttk.Treeview(
             tree_frame, columns=columns, show='tree headings',
-            selectmode='browse',
+            selectmode='extended',
         )
         self.tree.heading('#0', text='')
         self.tree.heading('file_name', text='文件名')
@@ -407,7 +433,9 @@ class FileCheckerApp:
 
         self.tree.bind('<Double-1>', self._on_tree_double_click)
         self.tree.bind('<<TreeviewSelect>>', self._on_tree_select)
-        self.tree.bind('<Delete>', lambda e: self._delete_selected_file())
+        self.tree.bind('<Delete>', lambda e: self._delete_selected_files())
+        self.tree.bind('<Control-a>', lambda e: self._select_all_results())
+        self.tree.bind('<Control-A>', lambda e: self._select_all_results())
 
         # 右键菜单
         self.tree_menu = tk.Menu(self.root, tearoff=0)
@@ -416,7 +444,8 @@ class FileCheckerApp:
         self.tree_menu.add_separator()
         self.tree_menu.add_command(label="📋 复制路径", command=self._copy_selected_path)
         self.tree_menu.add_separator()
-        self.tree_menu.add_command(label="🗑️ 彻底删除", command=self._delete_selected_file)
+        self.tree_menu.add_command(label="📁 移动选中文件...", command=self._move_selected_files)
+        self.tree_menu.add_command(label="🗑️ 彻底删除选中文件", command=self._delete_selected_files)
         self.tree.bind('<Button-3>', self._show_tree_menu)
 
         # 详情文本框
@@ -639,6 +668,7 @@ class FileCheckerApp:
         self.search_btn.config(state=tk.NORMAL)
         self.cancel_btn.config(state=tk.DISABLED)
         self.export_btn.config(state=tk.NORMAL if results else tk.DISABLED)
+        self.selected_count_label.config(text="")
 
         stats = self.search_engine.stats
         elapsed = stats.elapsed_seconds
@@ -704,13 +734,20 @@ class FileCheckerApp:
     def _on_tree_select(self, event):
         """树形视图中选中项变化"""
         selection = self.tree.selection()
-        if selection:
+        sel_count = len(selection)
+        if sel_count > 0:
             self.open_folder_btn.config(state=tk.NORMAL)
             self.delete_btn.config(state=tk.NORMAL)
+            self.move_btn.config(state=tk.NORMAL)
+            self.selected_count_label.config(
+                text=f"已选 {sel_count} 项" if sel_count > 1 else ""
+            )
             self._show_match_details(selection[0])
         else:
             self.open_folder_btn.config(state=tk.DISABLED)
             self.delete_btn.config(state=tk.DISABLED)
+            self.move_btn.config(state=tk.DISABLED)
+            self.selected_count_label.config(text="")
 
     def _on_tree_double_click(self, event):
         self._open_selected_file()
@@ -799,62 +836,154 @@ class FileCheckerApp:
         except Exception as e:
             messagebox.showerror("错误", f"无法打开文件夹:\n{e}")
 
-    def _delete_selected_file(self):
-        """彻底删除选中的文件"""
-        path = self._get_selected_file_path()
-        if not path:
+    def _get_selected_file_paths(self) -> list:
+        """获取所有选中文件的路径列表"""
+        paths = []
+        selection = self.tree.selection()
+        if not selection:
+            return paths
+        for item_id in selection:
+            values = self.tree.item(item_id, 'values')
+            if values and len(values) >= 2:
+                paths.append(values[1])
+        return paths
+
+    def _select_all_results(self):
+        """全选所有结果"""
+        for item in self.tree.get_children():
+            self.tree.selection_add(item)
+        self._on_tree_select(None)
+
+    def _delete_selected_files(self):
+        """批量彻底删除选中的文件"""
+        paths = self._get_selected_file_paths()
+        if not paths:
+            messagebox.showinfo("提示", "请先选择要删除的文件")
             return
 
         # 确认对话框
-        file_name = os.path.basename(path)
-        confirmed = messagebox.askyesno(
-            "确认删除",
-            f"确定要彻底删除以下文件吗？\n\n"
-            f"📄 {file_name}\n"
-            f"📂 {path}\n\n"
-            f"⚠️ 此操作不可恢复！文件将被永久删除，不会进入回收站。",
-            icon='warning',
-        )
+        count = len(paths)
+        if count == 1:
+            msg = f"确定要彻底删除以下文件吗？\n\n📄 {os.path.basename(paths[0])}\n📂 {paths[0]}"
+        else:
+            msg = f"确定要彻底删除以下 {count} 个文件吗？\n\n"
+            for i, p in enumerate(paths[:10], 1):
+                msg += f"  {i}. {os.path.basename(p)}\n"
+            if count > 10:
+                msg += f"  ... 还有 {count - 10} 个文件\n"
+        msg += "\n⚠️ 此操作不可恢复！文件将被永久删除，不会进入回收站。"
+
+        confirmed = messagebox.askyesno("确认批量删除", msg, icon='warning')
         if not confirmed:
             return
 
         # 执行删除
-        try:
-            os.remove(path)
-            # 从结果列表中移除
-            self._remove_result_by_path(path)
-            self.status_label.config(text=f"已彻底删除: {path}")
-        except PermissionError:
-            messagebox.showerror("删除失败",
-                f"没有权限删除该文件，可能正在被其他程序占用。\n\n{path}")
-        except FileNotFoundError:
-            messagebox.showwarning("文件不存在",
-                f"文件可能已被移动或删除。\n\n{path}")
-            self._remove_result_by_path(path)
-        except Exception as e:
-            messagebox.showerror("删除失败", f"删除文件时发生错误:\n{e}")
+        deleted = 0
+        failed = []
+        for path in paths:
+            try:
+                os.remove(path)
+                self._remove_result_by_path(path)
+                deleted += 1
+            except PermissionError:
+                failed.append((os.path.basename(path), "文件被占用"))
+            except FileNotFoundError:
+                self._remove_result_by_path(path)
+                deleted += 1
+            except Exception as e:
+                failed.append((os.path.basename(path), str(e)))
+
+        # 结果提示
+        if deleted > 0:
+            if failed:
+                msg = f"成功删除 {deleted} 个文件，{len(failed)} 个失败"
+            else:
+                msg = f"已彻底删除 {deleted} 个文件"
+        else:
+            msg = f"删除失败: {len(failed)} 个文件均无法删除"
+        self.status_label.config(text=msg)
+
+        if failed:
+            detail = "\n".join([f"  · {n}: {r}" for n, r in failed[:5]])
+            if len(failed) > 5:
+                detail += f"\n  ... 还有 {len(failed) - 5} 个"
+            messagebox.showwarning("部分删除失败", f"以下文件无法删除:\n{detail}")
+
+    def _move_selected_files(self):
+        """批量移动选中的文件到指定文件夹"""
+        paths = self._get_selected_file_paths()
+        if not paths:
+            messagebox.showinfo("提示", "请先选择要移动的文件")
+            return
+
+        # 选择目标文件夹
+        dest_dir = filedialog.askdirectory(title="选择目标文件夹")
+        if not dest_dir:
+            return
+
+        # 确认
+        count = len(paths)
+        msg = f"将 {count} 个文件移动到:\n\n📂 {dest_dir}\n\n确定吗？"
+        confirmed = messagebox.askyesno("确认移动", msg)
+        if not confirmed:
+            return
+
+        # 执行移动
+        moved = 0
+        failed = []
+        skipped = 0
+        for path in paths:
+            try:
+                import shutil
+                file_name = os.path.basename(path)
+                dest_path = os.path.join(dest_dir, file_name)
+                # 如果目标已存在，询问
+                if os.path.exists(dest_path):
+                    overwrite = messagebox.askyesno(
+                        "文件已存在",
+                        f"目标位置已存在同名文件:\n\n📄 {file_name}\n\n是否覆盖？",
+                    )
+                    if not overwrite:
+                        skipped += 1
+                        continue
+                shutil.move(path, dest_path)
+                moved += 1
+            except Exception as e:
+                failed.append((os.path.basename(path), str(e)))
+
+        # 结果提示
+        parts = []
+        if moved > 0:
+            parts.append(f"成功移动 {moved} 个文件")
+            self.status_label.config(text=f"已移动 {moved} 个文件到: {dest_dir}")
+        if skipped > 0:
+            parts.append(f"跳过 {skipped} 个")
+        if failed:
+            parts.append(f"失败 {len(failed)} 个")
+            detail = "\n".join([f"  · {n}: {r}" for n, r in failed[:5]])
+            messagebox.showwarning("部分移动失败", f"以下文件移动失败:\n{detail}")
+
+        if moved > 0:
+            messagebox.showinfo("移动完成", "、".join(parts) + f"\n\n目标: {dest_dir}")
 
     def _remove_result_by_path(self, file_path: str):
         """从 Treeview 和 all_results 中移除指定路径的结果"""
-        # 找到并删除 Treeview 中的项
         for item_id, result in self.all_results:
             if result.file_path == file_path:
                 self.tree.delete(item_id)
                 break
 
-        # 从 all_results 中移除
         self.all_results = [(iid, r) for iid, r in self.all_results if r.file_path != file_path]
 
-        # 更新计数
         count = len(self.all_results)
         self.result_count_label.config(
             text=f"找到 {count} 个匹配文件" if count > 0 else "未找到匹配文件"
         )
 
-        # 如果没有结果了，禁用导出和删除按钮
         if count == 0:
             self.export_btn.config(state=tk.DISABLED)
             self.delete_btn.config(state=tk.DISABLED)
+            self.move_btn.config(state=tk.DISABLED)
             self.detail_text.delete('1.0', tk.END)
 
     def _copy_selected_path(self):
